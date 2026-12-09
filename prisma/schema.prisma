@@ -1,0 +1,179 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Employee {
+  id                  Int                  @id @default(autoincrement())
+  empCode             String               @unique
+  fullName            String
+  department          String // TECH | OPERATIONS | SALES | DESIGN | custom
+  designation         String
+  monthlyGrossSalary  Float
+  basicSalary         Float
+  hra                 Float
+  allowances          Float
+  joiningDate         String // YYYY-MM-DD
+  status              String               @default("ACTIVE")
+  customFieldsJson    String               @default("{}")
+  leaveBalances       LeaveBalance[]
+  customLeaveBalances CustomLeaveBalance[]
+  attendance          AttendanceLog[]
+  weekly              WeeklySummary[]
+  payrolls            Payroll[]
+  leaves              LeaveRequest[]
+}
+
+model ShiftRule {
+  id                Int          @id @default(autoincrement())
+  name              String       @unique
+  shiftStart        String       @default("09:30")
+  shiftEnd          String       @default("19:30")
+  dailyShiftHours   Float        @default(10)
+  lunchBreakMins    Int          @default(30)
+  weeklyTargetHours Float        @default(48)
+  isDefault         Boolean      @default(false)
+  departments       Department[]
+}
+
+model Department {
+  id             Int        @id @default(autoincrement())
+  code           String     @unique
+  name           String
+  workSchedule   String     @default("MON_FRI") // MON_FRI | MON_SAT
+  shiftRuleId    Int?
+  shiftRule      ShiftRule? @relation(fields: [shiftRuleId], references: [id])
+  headEmployeeId Int?
+  isActive       Boolean    @default(true)
+}
+
+model LeaveTypeConfig {
+  id          Int     @id @default(autoincrement())
+  code        String  @unique
+  name        String
+  annualQuota Float   @default(0)
+  isPaid      Boolean @default(true)
+  isSystem    Boolean @default(false)
+  isActive    Boolean @default(true)
+}
+
+model CustomField {
+  id          Int     @id @default(autoincrement())
+  entity      String  @default("EMPLOYEE")
+  key         String  @unique
+  label       String
+  fieldType   String  @default("TEXT") // TEXT | SELECT | NUMBER | DATE
+  optionsJson String  @default("[]")
+  isActive    Boolean @default(true)
+}
+
+model AttendanceStatusConfig {
+  id           Int     @id @default(autoincrement())
+  code         String  @unique
+  label        String
+  countsAsPaid Boolean @default(true)
+  color        String  @default("slate")
+  isSystem     Boolean @default(false)
+  isActive     Boolean @default(true)
+}
+
+model CustomLeaveBalance {
+  id            Int      @id @default(autoincrement())
+  employeeId    Int
+  year          Int
+  leaveTypeCode String
+  remaining     Float    @default(0)
+  employee      Employee @relation(fields: [employeeId], references: [id])
+  @@unique([employeeId, year, leaveTypeCode])
+}
+
+model LeaveBalance {
+  id                   Int      @id @default(autoincrement())
+  employeeId           Int
+  year                 Int
+  sickLeaveRemaining   Float    @default(7)
+  casualLeaveRemaining Float    @default(7)
+  paidLeaveRemaining   Float    @default(18)
+  compOffBalance       Float    @default(0)
+  employee             Employee @relation(fields: [employeeId], references: [id])
+  @@unique([employeeId, year])
+}
+
+model AttendanceLog {
+  id                 Int      @id @default(autoincrement())
+  employeeId         Int
+  date               String
+  punchIn            String? // HH:MM
+  punchOut           String?
+  lunchDeductionMins Int      @default(30)
+  netWorkingHours    Float    @default(0)
+  dayStatus          String   @default("PRESENT") // PRESENT, WEEKLY_OFF, HOLIDAY, SL, CL, PL, COMP_OFF, LOP
+  isCompOffEarned    Boolean  @default(false)
+  employee           Employee @relation(fields: [employeeId], references: [id])
+  @@unique([employeeId, date])
+}
+
+model WeeklySummary {
+  id                Int      @id @default(autoincrement())
+  employeeId        Int
+  weekStartDate     String
+  weekEndDate       String
+  totalNetHours     Float
+  shortfallHours    Float
+  hasRedWarningFlag Boolean  @default(false)
+  hrReviewed        Boolean  @default(false)
+  employee          Employee @relation(fields: [employeeId], references: [id])
+  @@unique([employeeId, weekStartDate])
+}
+
+model LeaveRequest {
+  id             Int      @id @default(autoincrement())
+  employeeId     Int
+  type           String // SL | CL | PL | COMP_OFF | COMP_EARN | custom leave code
+  fromDate       String
+  toDate         String
+  days           Float
+  reason         String   @default("")
+  status         String   @default("PENDING") // PENDING | APPROVED | REJECTED
+  decisionRemark String   @default("")
+  decidedBy      String   @default("")
+  createdAt      DateTime @default(now())
+  employee       Employee @relation(fields: [employeeId], references: [id])
+}
+
+model Holiday {
+  id   Int    @id @default(autoincrement())
+  date String @unique
+  name String
+}
+
+model PayrollLock {
+  id       Int      @id @default(autoincrement())
+  month    Int
+  year     Int
+  lockedAt DateTime @default(now())
+  @@unique([month, year])
+}
+
+model Payroll {
+  id           Int      @id @default(autoincrement())
+  employeeId   Int
+  month        Int
+  year         Int
+  calendarDays Int
+  paidDays     Float
+  lopDays      Float
+  lopDeduction Float
+  grossEarned  Float
+  epfDeduction Float
+  ptDeduction  Float
+  tdsDeduction Float
+  netPayable   Float
+  payoutStatus String   @default("DRAFT")
+  employee     Employee @relation(fields: [employeeId], references: [id])
+  @@unique([employeeId, month, year])
+}
