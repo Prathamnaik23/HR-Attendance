@@ -1,4 +1,4 @@
-// ---- Date & business-rule helpers (all dates are "YYYY-MM-DD" strings) ----
+
 export const pad = (n: number) => String(n).padStart(2, "0");
 export const r2 = (n: number) => Math.round(n * 100) / 100;
 export const toDate = (s: string) => new Date(s + "T00:00:00Z");
