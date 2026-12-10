@@ -1,5 +1,6 @@
 import { PrismaClient } from "@prisma/client";
 import * as L from "./lib";
+import { hashPassword } from "./auth";
 const prisma = new PrismaClient();
 
 const people: [string, string, string, number][] = [
@@ -23,6 +24,7 @@ async function main() {
   await prisma.payroll.deleteMany();
   await prisma.payrollLock.deleteMany();
   await prisma.leaveRequest.deleteMany();
+  await prisma.user.deleteMany();
   await prisma.weeklySummary.deleteMany();
   await prisma.attendanceLog.deleteMany();
   await prisma.customLeaveBalance.deleteMany();
@@ -134,12 +136,23 @@ async function main() {
   await prisma.department.update({ where: { code: "SALES" }, data: { headEmployeeId: empByCode["EMP007"] } });
   await prisma.department.update({ where: { code: "DESIGN" }, data: { headEmployeeId: empByCode["EMP010"] } });
 
-  // Demo pending leave + comp-off requests across teams
-  await prisma.leaveRequest.create({ data: { employeeId: empByCode["EMP002"], type: "CL", fromDate: L.addDays(todayStr, 5), toDate: L.addDays(todayStr, 5), days: 1, reason: "Family function" } });
-  await prisma.leaveRequest.create({ data: { employeeId: empByCode["EMP004"], type: "SL", fromDate: L.addDays(todayStr, 8), toDate: L.addDays(todayStr, 9), days: 2, reason: "Fever" } });
-  await prisma.leaveRequest.create({ data: { employeeId: empByCode["EMP011"], type: "PL", fromDate: L.addDays(todayStr, 6), toDate: L.addDays(todayStr, 7), days: 2, reason: "Design conference travel" } });
-  await prisma.leaveRequest.create({ data: { employeeId: empByCode["EMP012"], type: "COMP_EARN", fromDate: L.addDays(todayStr, -3), toDate: L.addDays(todayStr, -3), days: 1, reason: "Worked 8.5 net hrs on weekly off (sprint release)" } });
+  // Demo pending leave + comp-off requests across teams (all reasons >= 10 chars)
+  await prisma.leaveRequest.create({ data: { employeeId: empByCode["EMP002"], department: "TECH", type: "CL", fromDate: L.addDays(todayStr, 5), toDate: L.addDays(todayStr, 5), days: 1, reason: "Attending close family function out of town" } });
+  await prisma.leaveRequest.create({ data: { employeeId: empByCode["EMP004"], department: "OPERATIONS", type: "SL", fromDate: L.addDays(todayStr, 8), toDate: L.addDays(todayStr, 9), days: 2, reason: "High fever and doctor advised two days rest" } });
+  await prisma.leaveRequest.create({ data: { employeeId: empByCode["EMP011"], department: "DESIGN", type: "PL", fromDate: L.addDays(todayStr, 6), toDate: L.addDays(todayStr, 7), days: 2, reason: "Design conference travel and workshop" } });
+  await prisma.leaveRequest.create({ data: { employeeId: empByCode["EMP012"], department: "DESIGN", type: "COMP_EARN", fromDate: L.addDays(todayStr, -3), toDate: L.addDays(todayStr, -3), days: 1, reason: "Worked 8.5 net hrs on weekly off (sprint release)" } });
 
-  console.log("Seeded", people.length, "employees across 4 departments (including Design Team) with Department Heads.");
+  // Role-based login accounts (HR Head, 4 Department Heads, and sample Employee)
+  const users = [
+    { empCode: "HR001", name: "HR Head", email: "hr.head@company.com", passwordHash: hashPassword("hrhead123"), role: "HR_HEAD", department: "ALL" },
+    { empCode: "EMP001", name: "Aarav Shah", email: "tech.head@company.com", passwordHash: hashPassword("techhead123"), role: "DEPT_HEAD", department: "TECH" },
+    { empCode: "EMP010", name: "Ananya Rao", email: "design.head@company.com", passwordHash: hashPassword("designhead123"), role: "DEPT_HEAD", department: "DESIGN" },
+    { empCode: "EMP005", name: "Rohan Joshi", email: "ops.head@company.com", passwordHash: hashPassword("opshead123"), role: "DEPT_HEAD", department: "OPERATIONS" },
+    { empCode: "EMP007", name: "Vikram Singh", email: "sales.head@company.com", passwordHash: hashPassword("saleshead123"), role: "DEPT_HEAD", department: "SALES" },
+    { empCode: "EMP002", name: "Diya Patel", email: "diya.patel@company.com", passwordHash: hashPassword("employee123"), role: "EMPLOYEE", department: "TECH" },
+  ];
+  for (const u of users) await prisma.user.create({ data: u });
+
+  console.log("Seeded", people.length, "employees across 4 departments (including Design Team) and", users.length, "RBAC login accounts.");
 }
 main().finally(() => prisma.$disconnect());

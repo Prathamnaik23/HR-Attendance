@@ -1,33 +1,51 @@
-export type UserRole = "HR_ADMIN" | "DEPT_HEAD";
+export type UserRole = "EMPLOYEE" | "DEPT_HEAD" | "HR_HEAD";
 
-export interface ActorState {
+export interface AuthUser {
+  id: string;
+  empCode: string;
+  name: string;
+  email: string;
   role: UserRole;
-  deptCode: string | null;
+  department: string;
 }
 
-let currentActor: ActorState = (() => {
+const TOKEN_KEY = "hr_auth_token";
+const USER_KEY = "hr_auth_user";
+
+let unauthorizedHandler: (() => void) | null = null;
+export function onUnauthorized(fn: () => void) {
+  unauthorizedHandler = fn;
+}
+
+export function getToken(): string | null {
+  try { return localStorage.getItem(TOKEN_KEY); } catch { return null; }
+}
+
+export function getUser(): AuthUser | null {
   try {
-    const saved = localStorage.getItem("hr_actor");
-    if (saved) return JSON.parse(saved);
-  } catch { /* ignore */ }
-  return { role: "HR_ADMIN", deptCode: null };
-})();
-
-export function getActor(): ActorState {
-  return currentActor;
+    const raw = localStorage.getItem(USER_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
 }
 
-export function setActor(role: UserRole, deptCode: string | null) {
-  currentActor = { role, deptCode: role === "DEPT_HEAD" ? deptCode : null };
-  try { localStorage.setItem("hr_actor", JSON.stringify(currentActor)); } catch { /* ignore */ }
+export function setSession(token: string, user: AuthUser) {
+  try {
+    localStorage.setItem(TOKEN_KEY, token);
+    localStorage.setItem(USER_KEY, JSON.stringify(user));
+  } catch { /* ignore */ }
+}
+
+export function clearSession() {
+  try {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(USER_KEY);
+  } catch { /* ignore */ }
 }
 
 export async function api<T = any>(path: string, opts?: { method?: string; body?: any }): Promise<T> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    "x-user-role": currentActor.role,
-  };
-  if (currentActor.deptCode) headers["x-dept-code"] = currentActor.deptCode;
+  const token = getToken();
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) headers["Authorization"] = `Bearer ${token}`;
 
   const r = await fetch("/api" + path, {
     method: opts?.method || (opts?.body ? "POST" : "GET"),
@@ -37,15 +55,19 @@ export async function api<T = any>(path: string, opts?: { method?: string; body?
   const text = await r.text();
   let j: any = {};
   try { j = text ? JSON.parse(text) : {}; } catch { j = {}; }
+  if (r.status === 401 && path !== "/auth/login") {
+    clearSession();
+    unauthorizedHandler?.();
+  }
   if (!r.ok) throw new Error(j.error || text || `Request failed (${r.status})`);
   return j;
 }
 
 export function csvDownloadUrl(path: string): string {
+  const token = getToken();
+  if (!token) return `/api${path}`;
   const sep = path.includes("?") ? "&" : "?";
-  const params = new URLSearchParams({ role: currentActor.role });
-  if (currentActor.deptCode) params.set("deptCode", currentActor.deptCode);
-  return `/api${path}${sep}${params.toString()}`;
+  return `/api${path}${sep}token=${encodeURIComponent(token)}`;
 }
 
 export function subscribeSync(onSync: (topic: string) => void): () => void {
@@ -117,6 +139,7 @@ export interface AppConfig {
 }
 
 export function deptLabel(config: AppConfig | null, code: string): string {
+  if (code === "ALL") return "All Departments";
   return config?.departments.find((d) => d.code === code)?.name || DEPTS[code] || code;
 }
 

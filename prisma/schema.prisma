@@ -7,6 +7,19 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+// Role values: "EMPLOYEE" | "DEPT_HEAD" | "HR_HEAD" (stored as String for SQLite compatibility)
+model User {
+  id             String         @id @default(uuid())
+  empCode        String         @unique
+  name           String
+  email          String         @unique
+  passwordHash   String
+  role           String         @default("EMPLOYEE") // EMPLOYEE | DEPT_HEAD | HR_HEAD
+  department     String         // TECH | DESIGN | OPERATIONS | SALES | ALL
+  createdAt      DateTime       @default(now())
+  reviewedLeaves LeaveRequest[] @relation("ReviewedByUser")
+}
+
 model Employee {
   id                  Int                  @id @default(autoincrement())
   empCode             String               @unique
@@ -131,18 +144,23 @@ model WeeklySummary {
 }
 
 model LeaveRequest {
-  id             Int      @id @default(autoincrement())
+  id             Int       @id @default(autoincrement())
   employeeId     Int
-  type           String // SL | CL | PL | COMP_OFF | COMP_EARN | custom leave code
+  department     String    @default("")
+  type           String    // SL | CL | PL | COMP_OFF | COMP_EARN | custom leave code
   fromDate       String
   toDate         String
   days           Float
-  reason         String   @default("")
-  status         String   @default("PENDING") // PENDING | APPROVED | REJECTED
-  decisionRemark String   @default("")
-  decidedBy      String   @default("")
-  createdAt      DateTime @default(now())
-  employee       Employee @relation(fields: [employeeId], references: [id])
+  reason         String    // Mandatory request_reason
+  status         String    @default("PENDING") // PENDING | APPROVED | DECLINED
+  reviewedById   String?
+  reviewedBy     User?     @relation("ReviewedByUser", fields: [reviewedById], references: [id])
+  declineReason  String?
+  reviewedAt     DateTime?
+  decisionRemark String    @default("")
+  decidedBy      String    @default("")
+  createdAt      DateTime  @default(now())
+  employee       Employee  @relation(fields: [employeeId], references: [id])
 }
 
 model Holiday {

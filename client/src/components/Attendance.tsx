@@ -1,16 +1,16 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, ChevronLeft, ChevronRight, CheckCircle2, Download } from "lucide-react";
-import { api, ActorState, AppConfig, addDays, csvDownloadUrl, deptLabel, lastCompletedWeek, subscribeSync, today } from "../api";
+import { api, AuthUser, AppConfig, addDays, csvDownloadUrl, deptLabel, lastCompletedWeek, subscribeSync, today } from "../api";
 
 const DAY = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 interface Props {
-  actor: ActorState;
+  user: AuthUser;
   config: AppConfig | null;
 }
 
-export default function Attendance({ actor, config }: Props) {
-  const initialDept = actor.role === "DEPT_HEAD" && actor.deptCode ? actor.deptCode : "ALL";
+export default function Attendance({ user, config }: Props) {
+  const initialDept = user.role === "HR_HEAD" ? "ALL" : user.department;
   const [dept, setDept] = useState(initialDept);
   const [week, setWeek] = useState(lastCompletedWeek());
   const [rows, setRows] = useState<any[]>([]);
@@ -19,8 +19,8 @@ export default function Attendance({ actor, config }: Props) {
   const [f, setF] = useState({ employeeId: "", date: today(), punchIn: "09:30", punchOut: "19:30", dayStatus: "" });
 
   useEffect(() => {
-    setDept(actor.role === "DEPT_HEAD" && actor.deptCode ? actor.deptCode : "ALL");
-  }, [actor.role, actor.deptCode]);
+    setDept(user.role === "HR_HEAD" ? "ALL" : user.department);
+  }, [user.id, user.role, user.department]);
 
   const load = () => api(`/attendance/grid?dept=${dept}&weekStart=${week}`).then(setRows).catch((e) => setMsg("Error: " + e.message));
   const loadEmps = () => api("/employees").then((e) => { setEmps(e); setF((x) => ({ ...x, employeeId: x.employeeId || String(e[0]?.id || "") })); }).catch((e) => setMsg("Error: " + e.message));
@@ -47,9 +47,11 @@ export default function Attendance({ actor, config }: Props) {
     catch (e: any) { setMsg("Error: " + e.message); }
   };
 
-  const deptButtons = actor.role === "DEPT_HEAD" && actor.deptCode
-    ? [{ code: actor.deptCode, name: deptLabel(config, actor.deptCode) }]
-    : [{ code: "ALL", name: "All" }, ...(config?.departments || []).map((d) => ({ code: d.code, name: d.name }))];
+  const deptButtons = user.role === "HR_HEAD"
+    ? [{ code: "ALL", name: "All" }, ...(config?.departments || []).map((d) => ({ code: d.code, name: d.name }))]
+    : [{ code: user.department, name: deptLabel(config, user.department) }];
+
+  const canReview = user.role === "HR_HEAD" || user.role === "DEPT_HEAD";
 
   return (
     <div className="space-y-6">
@@ -96,19 +98,19 @@ export default function Attendance({ actor, config }: Props) {
                 </td>
                 {r.days.map((d: any) => (
                   <td key={d.date} className={`p-3 text-center ${d.off ? "bg-slate-100 text-slate-400" : ""}`}>
-                    {d.hours !== null ? (
+                    {d.hours !== null && (d.hours > 0 || !d.status || d.status === "PRESENT") ? (
                       <div>
                         <span>{d.hours}</span>
                         {d.status && !["PRESENT", "WEEKLY_OFF", "HOLIDAY"].includes(d.status) && (
                           <div className="text-[10px] text-slate-500">{d.status}</div>
                         )}
                       </div>
-                    ) : d.off ? "Off" : d.status || "–"}
+                    ) : d.off ? "Off" : d.status ? <span className="text-xs font-medium text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">{d.status}</span> : "–"}
                   </td>
                 ))}
                 <td className={`p-3 text-center font-semibold ${r.flag ? "text-red-700" : ""}`}>{r.total}</td>
                 <td className="p-3">
-                  {r.flag && (
+                  {r.flag && canReview && (
                     <button onClick={() => review(r.summaryId, !r.hrReviewed)} className={`text-xs px-2 py-1 rounded border ${r.hrReviewed ? "bg-green-100 text-green-700" : "bg-white"}`}>
                       {r.hrReviewed ? <span className="flex items-center gap-1"><CheckCircle2 size={12} />Reviewed</span> : "Mark reviewed"}
                     </button>

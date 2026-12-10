@@ -3,6 +3,7 @@ import cors from "cors";
 import { PrismaClient } from "@prisma/client";
 import * as L from "./lib";
 import { assertCsvFilename, parseCsv, toCsv } from "./csv";
+import { AuthUser, UserRole, signToken, verifyPassword, verifyToken } from "./auth";
 
 const prisma = new PrismaClient();
 const app = express();
@@ -39,30 +40,89 @@ app.get("/api/events", (req, res) => {
   req.on("close", () => sseClients.delete(res));
 });
 
-// ---------- RBAC Actor ----------
-interface Actor { role: "HR_ADMIN" | "DEPT_HEAD"; deptCode: string | null; name: string; }
+// ---------- RBAC Auth Middleware ----------
+async function getActor(req: any): Promise<AuthUser> {
+  const authHeader = String(req.headers.authorization || "");
+  const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const token = bearer || String(req.query.token || "");
+  if (!token) throw new HttpError(401, "Authentication required. Please log in.");
+  const decoded = verifyToken(token);
+  if (!decoded) throw new HttpError(401, "Session expired or invalid. Please log in again.");
+  const user = await prisma.user.findUnique({ where: { id: decoded.id } });
+  if (!user) throw new HttpError(401, "User account not found.");
+  return {
+    id: user.id,
+    empCode: user.empCode,
+    name: user.name,
+    email: user.email,
+    role: user.role as UserRole,
+    department: user.department,
+  };
+}
 
-async function getActor(req: any): Promise<Actor> {
-  const rawRole = String(req.headers["x-user-role"] || req.query.role || "HR_ADMIN").toUpperCase();
-  const rawDept = String(req.headers["x-dept-code"] || req.query.deptCode || "").toUpperCase();
-  if (rawRole === "DEPT_HEAD") {
-    if (!rawDept) throw new HttpError(403, "Department Head role requires an assigned department.");
-    const dept = await prisma.department.findUnique({ where: { code: rawDept } });
-    if (!dept) throw new HttpError(403, `Unknown department: ${rawDept}`);
-    const head = dept.headEmployeeId ? await prisma.employee.findUnique({ where: { id: dept.headEmployeeId } }) : null;
-    return { role: "DEPT_HEAD", deptCode: dept.code, name: head ? `${head.fullName} (${dept.name} Head)` : `${dept.name} Head` };
+function requireRole(actor: AuthUser, ...roles: UserRole[]) {
+  if (!roles.includes(actor.role)) {
+    throw new HttpError(403, `Forbidden: requires role ${roles.join(" or ")}.`);
   }
-  return { role: "HR_ADMIN", deptCode: null, name: "HR Admin" };
 }
 
-function requireHrAdmin(actor: Actor) {
-  if (actor.role !== "HR_ADMIN") throw new HttpError(403, "Forbidden: HR Admin access required.");
+function requireHrAdmin(actor: AuthUser) {
+  requireRole(actor, "HR_HEAD");
 }
 
-function scopedDept(actor: Actor, requested?: string) {
-  if (actor.role === "DEPT_HEAD") return actor.deptCode!;
-  return requested && requested !== "ALL" ? requested : undefined;
+function scopedDept(actor: AuthUser, requested?: string): string | undefined {
+  if (actor.role === "HR_HEAD") {
+    return requested && requested !== "ALL" ? requested.toUpperCase() : undefined;
+  }
+  const reqUpper = requested ? requested.toUpperCase() : "";
+  if (reqUpper && reqUpper !== "ALL" && reqUpper !== actor.department) {
+    throw new HttpError(403, `Forbidden: cannot access ${reqUpper} department data.`);
+  }
+  return actor.department;
 }
+
+// ---------- Authentication Endpoints ----------
+app.get("/api/auth/demo-accounts", wrap(async (_req: any, res: any) => {
+  const users = await prisma.user.findMany({
+    select: { empCode: true, name: true, email: true, role: true, department: true },
+    orderBy: [{ role: "desc" }, { department: "asc" }],
+  });
+  res.json(users);
+}));
+
+app.post("/api/auth/login", wrap(async (req: any, res: any) => {
+  const identifier = String(req.body.email || req.body.identifier || "").trim();
+  const password = String(req.body.password || "");
+  if (!identifier || !password) throw new HttpError(400, "Email/EmpCode and password are required.");
+  const user = await prisma.user.findFirst({
+    where: {
+      OR: [
+        { email: identifier.toLowerCase() },
+        { empCode: identifier.toUpperCase() },
+      ],
+    },
+  });
+  if (!user || !verifyPassword(password, user.passwordHash)) {
+    throw new HttpError(401, "Invalid email/employee code or password.");
+  }
+  const authUser: AuthUser = {
+    id: user.id,
+    empCode: user.empCode,
+    name: user.name,
+    email: user.email,
+    role: user.role as UserRole,
+    department: user.department,
+  };
+  res.json({ token: signToken(authUser), user: authUser });
+}));
+
+app.get("/api/auth/me", wrap(async (req: any, res: any) => {
+  res.json(await getActor(req));
+}));
+
+app.post("/api/auth/logout", (_req: any, res: any) => {
+  res.json({ ok: true });
+});
 
 // ---------- Dynamic Rule Helpers ----------
 const isLocked = async (date: string) =>
@@ -201,14 +261,19 @@ async function syncAffectedPayrolls(fromDate: string, toDate: string) {
 }
 
 // ---------- Dynamic Config & Admin Settings ----------
-app.get("/api/config", wrap(async (_req: any, res: any) => {
+app.get("/api/config", wrap(async (req: any, res: any) => {
+  const actor = await getActor(req);
+  const dept = scopedDept(actor);
+  const empWhere: any = { status: "ACTIVE", ...(dept ? { department: dept } : {}) };
+  if (actor.role === "EMPLOYEE") empWhere.empCode = actor.empCode;
+
   const [departments, shiftRules, leaveTypes, customFields, attendanceStatuses, employees] = await Promise.all([
     prisma.department.findMany({ where: { isActive: true }, include: { shiftRule: true }, orderBy: { id: "asc" } }),
     prisma.shiftRule.findMany({ orderBy: { id: "asc" } }),
     prisma.leaveTypeConfig.findMany({ where: { isActive: true }, orderBy: { id: "asc" } }),
     prisma.customField.findMany({ where: { isActive: true }, orderBy: { id: "asc" } }),
     prisma.attendanceStatusConfig.findMany({ where: { isActive: true }, orderBy: { id: "asc" } }),
-    prisma.employee.findMany({ where: { status: "ACTIVE" }, select: { id: true, empCode: true, fullName: true, department: true, designation: true }, orderBy: { empCode: "asc" } }),
+    prisma.employee.findMany({ where: empWhere, select: { id: true, empCode: true, fullName: true, department: true, designation: true }, orderBy: { empCode: "asc" } }),
   ]);
   res.json({ departments, shiftRules, leaveTypes, customFields, attendanceStatuses, employees });
 }));
@@ -498,24 +563,34 @@ app.delete("/api/admin/employees/:id", wrap(async (req: any, res: any) => {
 }));
 
 // ---------- Employees / Dashboard / Warnings CSV ----------
+function empScopeWhere(actor: AuthUser, requestedDept?: string) {
+  const dept = scopedDept(actor, requestedDept);
+  if (actor.role === "EMPLOYEE") return { empCode: actor.empCode };
+  return dept ? { department: dept } : {};
+}
+
 app.get("/api/employees", wrap(async (req: any, res: any) => {
   const actor = await getActor(req);
-  const dept = scopedDept(actor, req.query.dept as string);
-  res.json(await prisma.employee.findMany({ where: dept ? { department: dept } : {}, orderBy: { empCode: "asc" } }));
+  res.json(await prisma.employee.findMany({ where: empScopeWhere(actor, req.query.dept as string), orderBy: { empCode: "asc" } }));
 }));
 
 app.get("/api/dashboard", wrap(async (req: any, res: any) => {
   const actor = await getActor(req);
   const dept = scopedDept(actor);
   const lastWeek = L.addDays(L.weekStartOf(L.today()), -7);
-  const rows = await weekly(dept, lastWeek);
-  const emps = await prisma.employee.findMany({ where: { status: "ACTIVE", ...(dept ? { department: dept } : {}) } });
+  const allRows = await weekly(dept, lastWeek);
+  const rows = actor.role === "EMPLOYEE" ? allRows.filter((r) => r.employee.empCode === actor.empCode) : allRows;
+  const emps = await prisma.employee.findMany({
+    where: { status: "ACTIVE", ...(actor.role === "EMPLOYEE" ? { empCode: actor.empCode } : dept ? { department: dept } : {}) },
+  });
   const headcount: Record<string, number> = {};
   emps.forEach((e) => (headcount[e.department] = (headcount[e.department] || 0) + 1));
-  const empFilter = dept ? { employee: { department: dept } } : {};
+  const empFilter = actor.role === "EMPLOYEE"
+    ? { employee: { empCode: actor.empCode } }
+    : dept ? { employee: { department: dept } } : {};
   res.json({
     role: actor.role,
-    deptCode: actor.deptCode,
+    deptCode: actor.department,
     totalEmployees: emps.length,
     headcount,
     pendingLeaves: await prisma.leaveRequest.count({ where: { status: "PENDING", type: { not: "COMP_EARN" }, ...empFilter } }),
@@ -529,7 +604,8 @@ app.get("/api/warnings/csv", wrap(async (req: any, res: any) => {
   const actor = await getActor(req);
   const dept = scopedDept(actor);
   const lastWeek = L.addDays(L.weekStartOf(L.today()), -7);
-  const rows = (await weekly(dept, lastWeek)).filter((r) => r.flag);
+  const allRows = (await weekly(dept, lastWeek)).filter((r) => r.flag);
+  const rows = actor.role === "EMPLOYEE" ? allRows.filter((r) => r.employee.empCode === actor.empCode) : allRows;
   const csv = toCsv(
     ["WeekStart", "EmpCode", "EmployeeName", "Department", "TotalNetHours", "WeeklyTargetHours", "ShortfallHours", "HRReviewed"],
     rows.map((r) => [lastWeek, r.employee.empCode, r.employee.fullName, r.employee.department, r.total, r.target, r.shortfall, r.hrReviewed ? "Yes" : "No"])
@@ -543,14 +619,16 @@ app.get("/api/warnings/csv", wrap(async (req: any, res: any) => {
 app.get("/api/attendance/grid", wrap(async (req: any, res: any) => {
   const actor = await getActor(req);
   const dept = scopedDept(actor, req.query.dept as string);
-  res.json(await weekly(dept, req.query.weekStart as string));
+  const rows = await weekly(dept, req.query.weekStart as string);
+  res.json(actor.role === "EMPLOYEE" ? rows.filter((r) => r.employee.empCode === actor.empCode) : rows);
 }));
 
 app.get("/api/attendance/csv", wrap(async (req: any, res: any) => {
   const actor = await getActor(req);
   const dept = scopedDept(actor, req.query.dept as string);
   const weekStart = req.query.weekStart as string;
-  const rows = await weekly(dept, weekStart);
+  const allRows = await weekly(dept, weekStart);
+  const rows = actor.role === "EMPLOYEE" ? allRows.filter((r) => r.employee.empCode === actor.empCode) : allRows;
   const dayHeaders = Array.from({ length: 7 }, (_, i) => L.addDays(weekStart, i));
   const csv = toCsv(
     ["EmpCode", "Name", "Department", ...dayHeaders, "WeeklyTotal", "Target", "Shortfall", "WarningFlag", "HRReviewed"],
@@ -573,8 +651,9 @@ app.get("/api/attendance/csv", wrap(async (req: any, res: any) => {
 
 app.post("/api/weekly/:id/review", wrap(async (req: any, res: any) => {
   const actor = await getActor(req);
+  requireRole(actor, "HR_HEAD", "DEPT_HEAD");
   const summary = await prisma.weeklySummary.findUniqueOrThrow({ where: { id: +req.params.id }, include: { employee: true } });
-  if (actor.role === "DEPT_HEAD" && summary.employee.department !== actor.deptCode) {
+  if (actor.role === "DEPT_HEAD" && summary.employee.department !== actor.department) {
     throw new HttpError(403, "Forbidden: cannot review another department's summary.");
   }
   const updated = await prisma.weeklySummary.update({ where: { id: summary.id }, data: { hrReviewed: !!req.body.reviewed } });
@@ -588,7 +667,10 @@ app.post("/api/attendance", wrap(async (req: any, res: any) => {
   if (!employeeId || !date) throw new Error("Employee and date are required.");
   if (await isLocked(date)) throw new Error("Attendance for this month is locked by HR.");
   const emp = await prisma.employee.findUniqueOrThrow({ where: { id: +employeeId } });
-  if (actor.role === "DEPT_HEAD" && emp.department !== actor.deptCode) {
+  if (actor.role === "EMPLOYEE" && emp.empCode !== actor.empCode) {
+    throw new HttpError(403, "Forbidden: can only log your own attendance.");
+  }
+  if (actor.role === "DEPT_HEAD" && emp.department !== actor.department) {
     throw new HttpError(403, "Forbidden: Department Head can only log attendance for their own team.");
   }
   const deptMap = await getDeptRulesMap();
@@ -631,7 +713,10 @@ app.get("/api/balances", wrap(async (req: any, res: any) => {
   const actor = await getActor(req);
   const dept = scopedDept(actor);
   const year = new Date().getFullYear();
-  const emps = await prisma.employee.findMany({ where: { status: "ACTIVE", ...(dept ? { department: dept } : {}) }, orderBy: { empCode: "asc" } });
+  const emps = await prisma.employee.findMany({
+    where: { status: "ACTIVE", ...(actor.role === "EMPLOYEE" ? { empCode: actor.empCode } : dept ? { department: dept } : {}) },
+    orderBy: { empCode: "asc" },
+  });
   const out = [];
   for (const e of emps) out.push({ employee: e, balance: await getBalance(e.id, year) });
   res.json(out);
@@ -642,8 +727,8 @@ app.get("/api/leaves", wrap(async (req: any, res: any) => {
   const dept = scopedDept(actor);
   res.json(
     await prisma.leaveRequest.findMany({
-      where: dept ? { employee: { department: dept } } : {},
-      include: { employee: true },
+      where: actor.role === "EMPLOYEE" ? { employee: { empCode: actor.empCode } } : dept ? { employee: { department: dept } } : {},
+      include: { employee: true, reviewedBy: { select: { id: true, empCode: true, name: true, role: true, department: true } } },
       orderBy: [{ status: "asc" }, { createdAt: "desc" }],
     })
   );
@@ -653,13 +738,13 @@ app.get("/api/leaves/csv", wrap(async (req: any, res: any) => {
   const actor = await getActor(req);
   const dept = scopedDept(actor);
   const reqs = await prisma.leaveRequest.findMany({
-    where: dept ? { employee: { department: dept } } : {},
-    include: { employee: true },
+    where: actor.role === "EMPLOYEE" ? { employee: { empCode: actor.empCode } } : dept ? { employee: { department: dept } } : {},
+    include: { employee: true, reviewedBy: { select: { name: true, role: true, department: true } } },
     orderBy: [{ status: "asc" }, { createdAt: "desc" }],
   });
   const csv = toCsv(
-    ["ID", "EmpCode", "EmployeeName", "Department", "Type", "FromDate", "ToDate", "Days", "Reason", "Status", "DecisionRemark", "DecidedBy"],
-    reqs.map((r) => [r.id, r.employee.empCode, r.employee.fullName, r.employee.department, r.type, r.fromDate, r.toDate, r.days, r.reason, r.status, r.decisionRemark, r.decidedBy])
+    ["ID", "EmpCode", "EmployeeName", "Department", "Type", "FromDate", "ToDate", "Days", "RequestReason", "Status", "DeclineReason", "DecisionRemark", "ReviewedBy", "ReviewedAt"],
+    reqs.map((r) => [r.id, r.employee.empCode, r.employee.fullName, r.employee.department, r.type, r.fromDate, r.toDate, r.days, r.reason, r.status, r.declineReason || "", r.decisionRemark, r.reviewedBy?.name || r.decidedBy, r.reviewedAt ? r.reviewedAt.toISOString() : ""])
   );
   res.setHeader("Content-Type", "text/csv; charset=utf-8");
   res.setHeader("Content-Disposition", "attachment; filename=leave-requests.csv");
@@ -669,11 +754,17 @@ app.get("/api/leaves/csv", wrap(async (req: any, res: any) => {
 app.post("/api/leaves", wrap(async (req: any, res: any) => {
   const actor = await getActor(req);
   const { employeeId, type, fromDate, toDate, reason } = req.body;
+  const cleanReason = String(reason || "").trim();
+  if (!cleanReason) throw new HttpError(400, "Leave reason is mandatory");
+  if (cleanReason.length < 10) throw new HttpError(400, "Leave reason must be at least 10 characters");
   const validTypes = new Set((await prisma.leaveTypeConfig.findMany({ where: { isActive: true } })).map((t) => t.code));
   if (!validTypes.has(type)) throw new Error(`Invalid leave type: ${type}`);
   if (!fromDate || !toDate || toDate < fromDate) throw new Error("To-date cannot be before from-date.");
   const emp = await prisma.employee.findUniqueOrThrow({ where: { id: +employeeId } });
-  if (actor.role === "DEPT_HEAD" && emp.department !== actor.deptCode) {
+  if (actor.role === "EMPLOYEE" && emp.empCode !== actor.empCode) {
+    throw new HttpError(403, "Forbidden: you can only submit leave requests for yourself.");
+  }
+  if (actor.role === "DEPT_HEAD" && emp.department !== actor.department) {
     throw new HttpError(403, "Forbidden: Department Head can only submit leave for their own team.");
   }
   const deptMap = await getDeptRulesMap();
@@ -682,32 +773,46 @@ app.post("/api/leaves", wrap(async (req: any, res: any) => {
   let days = 0;
   for (let d = fromDate; d <= toDate; d = L.addDays(d, 1)) if (!L.isWeeklyOff(schedule, d) && !holidays.has(d)) days++;
   if (days === 0) throw new Error("Selected dates are all weekly offs / holidays.");
-  const created = await prisma.leaveRequest.create({ data: { employeeId: emp.id, type, fromDate, toDate, days, reason: reason || "" } });
+  const created = await prisma.leaveRequest.create({
+    data: { employeeId: emp.id, department: emp.department, type, fromDate, toDate, days, reason: cleanReason },
+  });
   emitEvent("leaves");
   res.json(created);
 }));
 
 app.post("/api/leaves/:id/decision", wrap(async (req: any, res: any) => {
   const actor = await getActor(req);
+  requireRole(actor, "HR_HEAD", "DEPT_HEAD");
   const lr = await prisma.leaveRequest.findUniqueOrThrow({ where: { id: +req.params.id }, include: { employee: true } });
-  if (actor.role === "DEPT_HEAD" && lr.employee.department !== actor.deptCode) {
-    throw new HttpError(403, `Forbidden: Only HR Admin or ${lr.employee.department} Head can decide this request.`);
+  if (actor.role === "DEPT_HEAD" && lr.employee.department !== actor.department) {
+    throw new HttpError(403, `Forbidden: Only HR Head or ${lr.employee.department} Head can decide this request.`);
   }
   if (lr.status !== "PENDING") throw new Error("Already decided.");
-  const remark = String(req.body.remark || "").trim();
-  const decidedBy = actor.name;
+  const decidedBy = `${actor.name} (${actor.role === "HR_HEAD" ? "HR Head" : `${actor.department} Head`})`;
+  const now = new Date();
 
   if (!req.body.approve) {
-    const rejected = await prisma.leaveRequest.update({
+    const cleanDecline = String(req.body.declineReason ?? req.body.remark ?? "").trim();
+    if (!cleanDecline) throw new HttpError(400, "Rejection reason is required to decline a leave");
+    if (cleanDecline.length < 10) throw new HttpError(400, "Rejection reason must be at least 10 characters");
+    const declined = await prisma.leaveRequest.update({
       where: { id: lr.id },
-      data: { status: "REJECTED", decisionRemark: remark, decidedBy },
+      data: {
+        status: "DECLINED",
+        reviewedById: actor.id,
+        declineReason: cleanDecline,
+        decisionRemark: cleanDecline,
+        decidedBy,
+        reviewedAt: now,
+      },
     });
     await syncAffectedPayrolls(lr.fromDate, lr.toDate);
     emitEvent("leaves");
     emitEvent("payroll");
-    return res.json(rejected);
+    return res.json(declined);
   }
 
+  const remark = String(req.body.remark || "").trim();
   const year = +lr.fromDate.slice(0, 4);
   const bal = await getBalance(lr.employeeId, year);
   const field: Record<string, string> = { SL: "sickLeaveRemaining", CL: "casualLeaveRemaining", PL: "paidLeaveRemaining", COMP_OFF: "compOffBalance" };
@@ -732,14 +837,92 @@ app.post("/api/leaves/:id/decision", wrap(async (req: any, res: any) => {
     });
   }
 
+  // Reflect approved paid leave days immediately on attendance calendar where no punch exists
+  if (lr.type !== "COMP_EARN") {
+    const deptMap = await getDeptRulesMap();
+    const schedule = deptMap[lr.employee.department]?.workSchedule || "MON_FRI";
+    const holidays = new Set((await prisma.holiday.findMany()).map((h) => h.date));
+    for (let d = lr.fromDate; d <= lr.toDate; d = L.addDays(d, 1)) {
+      if (L.isWeeklyOff(schedule, d) || holidays.has(d)) continue;
+      const existingLog = await prisma.attendanceLog.findUnique({ where: { employeeId_date: { employeeId: lr.employeeId, date: d } } });
+      if (!existingLog) {
+        await prisma.attendanceLog.create({
+          data: { employeeId: lr.employeeId, date: d, netWorkingHours: 0, dayStatus: lr.type, lunchDeductionMins: 0 },
+        });
+      }
+    }
+  }
+
   const approved = await prisma.leaveRequest.update({
     where: { id: lr.id },
-    data: { status: "APPROVED", decisionRemark: remark, decidedBy },
+    data: { status: "APPROVED", reviewedById: actor.id, decisionRemark: remark, decidedBy, reviewedAt: now },
   });
   await syncAffectedPayrolls(lr.fromDate, lr.toDate);
   emitEvent("leaves");
+  emitEvent("attendance");
   emitEvent("payroll");
   res.json(approved);
+}));
+
+// ---------- HR Head Exclusive Global Activity & Audit Log ----------
+app.get("/api/hr/leave-activity", wrap(async (req: any, res: any) => {
+  const actor = await getActor(req);
+  requireRole(actor, "HR_HEAD");
+  const dept = req.query.dept && req.query.dept !== "ALL" ? String(req.query.dept).toUpperCase() : undefined;
+  const status = req.query.status && req.query.status !== "ALL" ? String(req.query.status).toUpperCase() : undefined;
+  const rows = await prisma.leaveRequest.findMany({
+    where: {
+      ...(dept ? { employee: { department: dept } } : {}),
+      ...(status ? { status } : {}),
+    },
+    include: {
+      employee: { select: { id: true, empCode: true, fullName: true, department: true, designation: true } },
+      reviewedBy: { select: { id: true, empCode: true, name: true, email: true, role: true, department: true } },
+    },
+    orderBy: [{ reviewedAt: "desc" }, { createdAt: "desc" }],
+  });
+  res.json(rows);
+}));
+
+app.get("/api/hr/leave-activity/csv", wrap(async (req: any, res: any) => {
+  const actor = await getActor(req);
+  requireRole(actor, "HR_HEAD");
+  const dept = req.query.dept && req.query.dept !== "ALL" ? String(req.query.dept).toUpperCase() : undefined;
+  const status = req.query.status && req.query.status !== "ALL" ? String(req.query.status).toUpperCase() : undefined;
+  const rows = await prisma.leaveRequest.findMany({
+    where: {
+      ...(dept ? { employee: { department: dept } } : {}),
+      ...(status ? { status } : {}),
+    },
+    include: {
+      employee: { select: { empCode: true, fullName: true, department: true } },
+      reviewedBy: { select: { name: true, role: true, department: true } },
+    },
+    orderBy: [{ reviewedAt: "desc" }, { createdAt: "desc" }],
+  });
+  const csv = toCsv(
+    ["RequestID", "EmpCode", "EmployeeName", "Department", "LeaveType", "FromDate", "ToDate", "Days", "LeaveReason", "Status", "ReviewedBy", "ReviewerRole", "DeclineReason", "ActionTimestamp", "SubmittedAt"],
+    rows.map((r) => [
+      r.id,
+      r.employee.empCode,
+      r.employee.fullName,
+      r.employee.department,
+      r.type,
+      r.fromDate,
+      r.toDate,
+      r.days,
+      r.reason,
+      r.status,
+      r.reviewedBy?.name || r.decidedBy || "",
+      r.reviewedBy?.role || "",
+      r.declineReason || "",
+      r.reviewedAt ? r.reviewedAt.toISOString() : "",
+      r.createdAt.toISOString(),
+    ])
+  );
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", "attachment; filename=hr-global-leave-activity.csv");
+  res.send(csv);
 }));
 
 // ---------- Payroll (HR Admin Only) ----------

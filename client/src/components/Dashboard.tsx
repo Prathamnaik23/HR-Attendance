@@ -1,13 +1,13 @@
 import { useEffect, useState } from "react";
 import { Users, ClipboardList, AlertTriangle, Download } from "lucide-react";
-import { api, ActorState, AppConfig, csvDownloadUrl, deptLabel, subscribeSync } from "../api";
+import { api, AuthUser, AppConfig, csvDownloadUrl, deptLabel, subscribeSync } from "../api";
 
 interface Props {
-  actor: ActorState;
+  user: AuthUser;
   config: AppConfig | null;
 }
 
-export default function Dashboard({ actor, config }: Props) {
+export default function Dashboard({ user, config }: Props) {
   const [d, setD] = useState<any>(null);
   const [err, setErr] = useState("");
   const load = () => {
@@ -19,7 +19,7 @@ export default function Dashboard({ actor, config }: Props) {
     return subscribeSync((topic) => {
       if (["leaves", "attendance", "employees", "config", "dashboard"].includes(topic)) load();
     });
-  }, [actor.role, actor.deptCode]);
+  }, [user.id]);
 
   if (err) {
     return (
@@ -38,9 +38,9 @@ export default function Dashboard({ actor, config }: Props) {
   );
   return (
     <div className="space-y-6">
-      {actor.role === "DEPT_HEAD" && actor.deptCode && (
+      {user.role === "DEPT_HEAD" && (
         <div className="bg-amber-50 border border-amber-200 text-amber-900 px-4 py-2.5 rounded-xl text-sm">
-          Department Head View: showing employees, leave approvals, and 48-hr warnings for <b>{deptLabel(config, actor.deptCode)}</b> only.
+          Department Head View: strictly scoped to <b>{deptLabel(config, user.department)}</b> employees, attendance, leave approvals, and 48-hr warnings.
         </div>
       )}
 
